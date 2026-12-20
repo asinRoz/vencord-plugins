@@ -124,6 +124,12 @@ interface ActiveShakeTarget {
     expiresAt: number;
 }
 
+interface ActiveRoomTarget {
+    channelId: string;
+    guildId: string;
+    channelName?: string;
+}
+
 interface FloatingPanelPosition {
     x: number;
     y: number;
@@ -135,6 +141,8 @@ export const settings = definePluginSettings({
     deafenUserId: { type: OptionType.STRING, description: "", hidden: true, default: "" },
     targetsJson: { type: OptionType.STRING, description: "", hidden: true, default: "[]" },
     protectionTargetsJson: { type: OptionType.STRING, description: "", hidden: true, default: "[]" },
+    protectedRoomsJson: { type: OptionType.STRING, description: "", hidden: true, default: "[]" },
+    mutedRoomsJson: { type: OptionType.STRING, description: "", hidden: true, default: "[]" },
     tetherTargetsJson: { type: OptionType.STRING, description: "", hidden: true, default: "[]" },
     whitelistJson: { type: OptionType.STRING, description: "", hidden: true, default: "[]" },
     floatingPanelPositionJson: { type: OptionType.STRING, description: "", hidden: true, default: "{\"x\":24,\"y\":120}" },
@@ -155,8 +163,8 @@ export const settings = definePluginSettings({
     },
     keepMuteOnLeave: {
         type: OptionType.BOOLEAN,
-        description: "Susturulan kullanıcı ses kanalından çıkıp geri girdiğinde susturma takibini koru",
-        default: true
+        description: "Susturulan veya kulaklığı kapatılan kullanıcı odadan çıkınca takibi koru (kapalıysa odadan çıktığında otomatik kaldırır)",
+        default: false
     },
     showAutoToasts: {
         type: OptionType.BOOLEAN,
@@ -215,6 +223,7 @@ const lastRawEventSignature = new Map<string, { sig: string; at: number; }>();
 const forbiddenGuildUntil = new Map<string, number>();
 const lastAutoToastAt = new Map<string, number>();
 const lockedChannelByUser = new Map<string, { guildId: string; channelId: string; }>();
+const seenInVoiceUsers = new Set<string>();
 let lastMyVoiceChannelId: string | null = null;
 let lastManualDisconnectAt = 0;
 let lastAutoReconnectAt = 0;
@@ -965,6 +974,201 @@ let cachedWhitelistRaw: string | null = null;
 let cachedWhitelistList: ActiveWhitelistTarget[] = [];
 const whitelistUsersSet = new Set<string>();
 
+let cachedProtectedRoomsRaw: string | null = null;
+let cachedProtectedRoomsList: ActiveRoomTarget[] = [];
+const protectedRoomIdsSet = new Set<string>();
+
+let cachedMutedRoomsRaw: string | null = null;
+let cachedMutedRoomsList: ActiveRoomTarget[] = [];
+const mutedRoomIdsSet = new Set<string>();
+
+function rebuildProtectedRoomsIndex(list: ActiveRoomTarget[]) {
+    protectedRoomIdsSet.clear();
+    for (const room of list) {
+        protectedRoomIdsSet.add(room.channelId);
+    }
+}
+
+function rebuildMutedRoomsIndex(list: ActiveRoomTarget[]) {
+    mutedRoomIdsSet.clear();
+    for (const room of list) {
+        mutedRoomIdsSet.add(room.channelId);
+    }
+}
+
+function getProtectedRooms(): ActiveRoomTarget[] {
+    const raw = settings.store.protectedRoomsJson || "[]";
+    if (raw === cachedProtectedRoomsRaw) {
+        return cachedProtectedRoomsList;
+    }
+
+    let valid: ActiveRoomTarget[];
+    try {
+        const parsed = JSON.parse(raw) as ActiveRoomTarget[];
+        valid = parsed.filter(r => typeof r?.channelId === "string" && typeof r?.guildId === "string");
+    } catch {
+        valid = [];
+    }
+
+    cachedProtectedRoomsRaw = raw;
+    cachedProtectedRoomsList = valid;
+    rebuildProtectedRoomsIndex(valid);
+    return valid;
+}
+
+function setProtectedRooms(rooms: ActiveRoomTarget[]) {
+    const unique = rooms.filter((r, i, all) => all.findIndex(o => o.channelId === r.channelId) === i);
+    const raw = JSON.stringify(unique);
+    cachedProtectedRoomsRaw = raw;
+    cachedProtectedRoomsList = unique;
+    rebuildProtectedRoomsIndex(unique);
+    settings.store.protectedRoomsJson = raw;
+}
+
+function isRoomProtected(channelId: string | null | undefined): boolean {
+    if (!channelId) return false;
+    getProtectedRooms();
+    return protectedRoomIdsSet.has(channelId);
+}
+
+function getMutedRooms(): ActiveRoomTarget[] {
+    const raw = settings.store.mutedRoomsJson || "[]";
+    if (raw === cachedMutedRoomsRaw) {
+        return cachedMutedRoomsList;
+    }
+
+    let valid: ActiveRoomTarget[];
+    try {
+        const parsed = JSON.parse(raw) as ActiveRoomTarget[];
+        valid = parsed.filter(r => typeof r?.channelId === "string" && typeof r?.guildId === "string");
+    } catch {
+        valid = [];
+    }
+
+    cachedMutedRoomsRaw = raw;
+    cachedMutedRoomsList = valid;
+    rebuildMutedRoomsIndex(valid);
+    return valid;
+}
+
+function setMutedRooms(rooms: ActiveRoomTarget[]) {
+    const unique = rooms.filter((r, i, all) => all.findIndex(o => o.channelId === r.channelId) === i);
+    const raw = JSON.stringify(unique);
+    cachedMutedRoomsRaw = raw;
+    cachedMutedRoomsList = unique;
+    rebuildMutedRoomsIndex(unique);
+    settings.store.mutedRoomsJson = raw;
+}
+
+function isRoomMuted(channelId: string | null | undefined): boolean {
+    if (!channelId) return false;
+    getMutedRooms();
+    return mutedRoomIdsSet.has(channelId);
+}
+
+function getRoomDisplayName(room: ActiveRoomTarget): string {
+    return ChannelStore.getChannel(room.channelId)?.name || room.channelName || room.channelId;
+}
+
+function removeProtectedRoom(channelId: string, silent = false) {
+    const existing = getProtectedRooms().find(r => r.channelId === channelId);
+    setProtectedRooms(getProtectedRooms().filter(r => r.channelId !== channelId));
+    if (!silent) {
+        const label = existing ? getRoomDisplayName(existing) : (ChannelStore.getChannel(channelId)?.name || "Oda");
+        showToast(`${label}: Oda koruması kapatıldı`, Toasts.Type.INFO);
+    }
+}
+
+function toggleRoomProtection(channel: Channel) {
+    const guildId = getGuildId(channel);
+    if (!guildId) return;
+
+    const channelLabel = channel.name || "Ses Kanalı";
+    if (isRoomProtected(channel.id)) {
+        removeProtectedRoom(channel.id);
+        return;
+    }
+
+    if (isRoomMuted(channel.id)) {
+        setMutedRooms(getMutedRooms().filter(r => r.channelId !== channel.id));
+    }
+
+    setProtectedRooms([
+        ...getProtectedRooms(),
+        { channelId: channel.id, guildId, channelName: channelLabel }
+    ]);
+
+    const userIds = getChannelVoiceUserIds(channel.id, guildId, true);
+    for (const uid of userIds) {
+        reconcileUserVoiceState(uid, undefined, true);
+    }
+
+    showToast(`${channelLabel}: Oda korumaya alındı`, Toasts.Type.SUCCESS);
+}
+
+function disableRoomMute(channelId: string, unmuteMembers = true, silent = false) {
+    const existing = getMutedRooms().find(r => r.channelId === channelId);
+    const channel = ChannelStore.getChannel(channelId);
+    const guildId = existing?.guildId ?? getGuildId(channel);
+    const channelLabel = channel?.name || existing?.channelName || "Ses Kanalı";
+
+    setMutedRooms(getMutedRooms().filter(r => r.channelId !== channelId));
+
+    if (unmuteMembers && guildId) {
+        const muteAction = getAction("mute");
+        const userIds = getChannelVoiceUserIds(channelId, guildId, false).filter(uid => !isTargetActive(muteAction, uid));
+        if (userIds.length > 0 && channel) {
+            void bulkPatchChannelVoiceMembers(
+                channel,
+                { mute: false },
+                c => `${c} kişinin oda susturması kaldırılıyor...`,
+                c => `${c} kişinin oda susturması kaldırıldı`,
+                false,
+                false
+            );
+            return;
+        }
+    }
+
+    if (!silent) {
+        showToast(`${channelLabel}: Oda susturma kapatıldı`, Toasts.Type.INFO);
+    }
+}
+
+function toggleRoomMute(channel: Channel) {
+    const guildId = getGuildId(channel);
+    if (!guildId) return;
+
+    const channelLabel = channel.name || "Ses Kanalı";
+    if (isRoomMuted(channel.id)) {
+        disableRoomMute(channel.id, true, false);
+        return;
+    }
+
+    if (isRoomProtected(channel.id)) {
+        setProtectedRooms(getProtectedRooms().filter(r => r.channelId !== channel.id));
+    }
+
+    setMutedRooms([
+        ...getMutedRooms(),
+        { channelId: channel.id, guildId, channelName: channelLabel }
+    ]);
+
+    const userIds = getChannelVoiceUserIds(channel.id, guildId, false).filter(uid => !isImmuneFromBulkHarm(uid));
+    if (userIds.length > 0) {
+        void bulkPatchChannelVoiceMembers(
+            channel,
+            { mute: true },
+            c => `${c} kişi oda susturmasına alınıyor...`,
+            c => `${c} kişi oda susturmasına alındı`,
+            false,
+            true
+        );
+    } else {
+        showToast(`${channelLabel}: Oda susturmaya alındı`, Toasts.Type.SUCCESS);
+    }
+}
+
 function rebuildWhitelistIndex(list: ActiveWhitelistTarget[]) {
     whitelistUsersSet.clear();
     for (const item of list) {
@@ -1021,9 +1225,13 @@ function removeWhitelistTarget(userId: string) {
 function isImmuneFromBulkHarm(userId: string): boolean {
     getWhitelistTargets();
     getProtectionTargets();
+    getProtectedRooms();
     if (whitelistUsersSet.has(userId)) return true;
     const prots = protectionsByUserMap.get(userId);
-    return Boolean(prots && prots.size > 0);
+    if (prots && prots.size > 0) return true;
+    const st = getVoiceState(userId);
+    if (st?.channelId && protectedRoomIdsSet.has(st.channelId)) return true;
+    return false;
 }
 
 function getShieldProtectionsForUser(userId: string): ProtectionAction[] {
@@ -1514,6 +1722,10 @@ function addTarget(action: VoiceAction, user: User) {
     const avatarUrl = getUserAvatarUrl(user, 64);
     targets.push({ actionId: action.id, userId: user.id, label, avatarUrl });
     setTargets(targets);
+
+    if (getVoiceState(user.id)?.channelId) {
+        seenInVoiceUsers.add(user.id);
+    }
 }
 
 function addProtectionTarget(protection: ProtectionAction, user: User) {
@@ -1545,6 +1757,11 @@ function removeTarget(action: VoiceAction, userId: string) {
     setTargets(getTargets().filter(target => target.actionId !== action.id || target.userId !== userId));
     if (settings.store[action.key] === userId)
         settings.store[action.key] = "";
+
+    const remaining = targetsByUserMap.get(userId);
+    if (!remaining || (!remaining.has("mute") && !remaining.has("deafen"))) {
+        seenInVoiceUsers.delete(userId);
+    }
 }
 
 function removeProtectionTarget(protection: ProtectionAction, userId: string) {
@@ -1560,17 +1777,21 @@ function reconcileUserVoiceState(userId: string, explicitState?: VoiceState | nu
     getTargets();
     getProtectionTargets();
     getTetherTargets();
+    getProtectedRooms();
+    getMutedRooms();
 
     const userActions = targetsByUserMap.get(userId);
     const userProtections = protectionsByUserMap.get(userId);
     const userTethered = tetherUsersSet.has(userId);
 
-    if (!userActions?.size && !userProtections?.size && !userTethered) {
-        return;
-    }
-
     const currentUserId = UserStore.getCurrentUser()?.id;
     const state = explicitState !== undefined ? explicitState : getVoiceState(userId);
+    const inProtectedRoom = Boolean(state?.channelId && protectedRoomIdsSet.has(state.channelId));
+    const inMutedRoom = Boolean(state?.channelId && mutedRoomIdsSet.has(state.channelId));
+
+    if (!userActions?.size && !userProtections?.size && !userTethered && !inProtectedRoom && !inMutedRoom) {
+        return;
+    }
 
     if (!state || !state.channelId) {
         // Auto-rejoin if a bot disconnected us while Atılma Koruması is active!
@@ -1588,12 +1809,26 @@ function reconcileUserVoiceState(userId: string, explicitState?: VoiceState | nu
             return;
         }
 
-        if (userActions?.has("mute") && !settings.store.keepMuteOnLeave) {
-            removeTarget(getAction("mute"), userId);
-            showToast("Kullanici odadan ciktigi icin sustur takibi kapatildi", Toasts.Type.INFO);
+        if (!settings.store.keepMuteOnLeave && seenInVoiceUsers.has(userId)) {
+            const removedLabels: string[] = [];
+            if (userActions?.has("mute")) {
+                removeTarget(getAction("mute"), userId);
+                removedLabels.push("sustur");
+            }
+            if (userActions?.has("deafen")) {
+                removeTarget(getAction("deafen"), userId);
+                removedLabels.push("kulaklık");
+            }
+            if (removedLabels.length > 0) {
+                seenInVoiceUsers.delete(userId);
+                const label = getUserLabel(userId);
+                showToast(`${label} odadan çıktığı için ${removedLabels.join(" ve ")} takibi kaldırıldı`, Toasts.Type.INFO);
+            }
         }
         return;
     }
+
+    seenInVoiceUsers.add(userId);
 
     const guildId = resolveGuildIdFromState(state);
     if (!guildId) return;
@@ -1614,23 +1849,24 @@ function reconcileUserVoiceState(userId: string, explicitState?: VoiceState | nu
         return;
     }
 
-    // 2. Protections (Sustur Koruması / Kulaklık Koruması / Taşıma Koruması)
-    const hasMuteProt = userProtections?.has("muteProtection") ?? false;
-    const hasDeafProt = userProtections?.has("deafenProtection") ?? false;
+    // 2. Protections (Sustur Koruması / Kulaklık Koruması / Taşıma Koruması / Oda Koruması)
+    const hasMuteProt = (userProtections?.has("muteProtection") ?? false) || inProtectedRoom;
+    const hasDeafProt = (userProtections?.has("deafenProtection") ?? false) || inProtectedRoom;
     const hasMoveProt = userProtections?.has("moveProtection") ?? false;
+    const shouldRoomMute = inMutedRoom && userId !== currentUserId && !hasMuteProt && !isWhitelisted(userId);
 
     if (hasMuteProt && state.mute === true) {
         patchBody.mute = false;
-        messages.push(getProtection("muteProtection").successMsg);
+        messages.push(inProtectedRoom ? "Oda koruması susturmayı kaldırdı" : getProtection("muteProtection").successMsg);
         isProtectionPatch = true;
-    } else if (!hasMuteProt && userActions?.has("mute") && state.mute !== true) {
+    } else if (!hasMuteProt && (userActions?.has("mute") || shouldRoomMute) && state.mute !== true) {
         patchBody.mute = true;
-        messages.push(getAction("mute").successMsg);
+        messages.push(shouldRoomMute && !userActions?.has("mute") ? "Oda susturması uygulandı" : getAction("mute").successMsg);
     }
 
     if (hasDeafProt && state.deaf === true) {
         patchBody.deaf = false;
-        messages.push(getProtection("deafenProtection").successMsg);
+        messages.push(inProtectedRoom ? "Oda koruması kulaklığı açtı" : getProtection("deafenProtection").successMsg);
         isProtectionPatch = true;
     } else if (!hasDeafProt && userActions?.has("deafen") && state.deaf !== true) {
         patchBody.deaf = true;
@@ -1686,12 +1922,26 @@ function reconcileAllActiveTargets(manualForce = false) {
     getTargets();
     getProtectionTargets();
     getTetherTargets();
+    const protectedRooms = getProtectedRooms();
+    const mutedRooms = getMutedRooms();
 
     const allTrackedUserIds = new Set<string>([
         ...targetsByUserMap.keys(),
         ...protectionsByUserMap.keys(),
         ...tetherUsersSet.values()
     ]);
+
+    for (const room of protectedRooms) {
+        for (const uid of getChannelVoiceUserIds(room.channelId, room.guildId, true)) {
+            allTrackedUserIds.add(uid);
+        }
+    }
+
+    for (const room of mutedRooms) {
+        for (const uid of getChannelVoiceUserIds(room.channelId, room.guildId, false)) {
+            allTrackedUserIds.add(uid);
+        }
+    }
 
     if (allTrackedUserIds.size === 0) return;
 
@@ -1727,6 +1977,8 @@ function ActiveTargetsPanel() {
     const [, forceUpdate] = React.useState(0);
     const activeTargets = getActiveTargets();
     const activeProtections = getActiveProtections();
+    const activeProtectedRooms = getProtectedRooms();
+    const activeMutedRooms = getMutedRooms();
     const activeFollowTargets = getActiveFollowTargets();
     const activeClearDMTargets = getActiveClearDMs();
     const activeTetherTargets = getTetherTargets();
@@ -1912,7 +2164,7 @@ function ActiveTargetsPanel() {
         </Forms.FormSection>
     );
 
-    if (activeTargets.length === 0 && activeProtections.length === 0 && activeFollowTargets.length === 0 && activeClearDMTargets.length === 0 && activeTetherTargets.length === 0 && activeShakeTargets.length === 0) {
+    if (activeTargets.length === 0 && activeProtections.length === 0 && activeProtectedRooms.length === 0 && activeMutedRooms.length === 0 && activeFollowTargets.length === 0 && activeClearDMTargets.length === 0 && activeTetherTargets.length === 0 && activeShakeTargets.length === 0) {
         return (
             <>
                 {colorSection}
@@ -1928,9 +2180,56 @@ function ActiveTargetsPanel() {
         <>
             {colorSection}
             {whitelistSection}
-            {activeTargets.length > 0 && (
+            {(activeTargets.length > 0 || activeMutedRooms.length > 0) && (
                 <Forms.FormSection title="Aktif hedefler">
                     <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                        {activeMutedRooms.map(room => (
+                            <div
+                                key={`muted-room-${room.channelId}`}
+                                style={{
+                                    display: "grid",
+                                    gridTemplateColumns: "40px 1fr auto",
+                                    alignItems: "center",
+                                    gap: 12,
+                                    padding: "10px 12px",
+                                    border: "1px solid var(--background-modifier-accent)",
+                                    borderRadius: 6
+                                }}
+                            >
+                                <div
+                                    style={{
+                                        width: 40,
+                                        height: 40,
+                                        borderRadius: "50%",
+                                        background: "var(--background-secondary)",
+                                        display: "flex",
+                                        alignItems: "center",
+                                        justifyContent: "center",
+                                        fontWeight: 700
+                                    }}
+                                >
+                                    #
+                                </div>
+                                <div style={{ minWidth: 0 }}>
+                                    <Forms.FormTitle tag="h5" style={{ margin: 0 }}>
+                                        Oda Susturma
+                                    </Forms.FormTitle>
+                                    <Forms.FormText style={{ overflowWrap: "anywhere" }}>
+                                        {getRoomDisplayName(room)} - {room.channelId}
+                                    </Forms.FormText>
+                                </div>
+                                <Button
+                                    variant="secondary"
+                                    size="small"
+                                    onClick={() => {
+                                        disableRoomMute(room.channelId, true, false);
+                                        refresh();
+                                    }}
+                                >
+                                    Kapat
+                                </Button>
+                            </div>
+                        ))}
                         {activeTargets.map(target => (
                             <div
                                 key={`${target.action.id}-${target.userId}`}
@@ -1972,6 +2271,8 @@ function ActiveTargetsPanel() {
                             variant="secondary"
                             size="small"
                             onClick={() => {
+                                for (const room of activeMutedRooms)
+                                    disableRoomMute(room.channelId, true, true);
                                 for (const { action, userId } of activeTargets)
                                     stopAction(action, userId);
                                 refresh();
@@ -1982,9 +2283,56 @@ function ActiveTargetsPanel() {
                     </div>
                 </Forms.FormSection>
             )}
-            {activeProtections.length > 0 && (
+            {(activeProtections.length > 0 || activeProtectedRooms.length > 0) && (
                 <Forms.FormSection title="Koruma bolmesi">
                     <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                        {activeProtectedRooms.map(room => (
+                            <div
+                                key={`protected-room-${room.channelId}`}
+                                style={{
+                                    display: "grid",
+                                    gridTemplateColumns: "40px 1fr auto",
+                                    alignItems: "center",
+                                    gap: 12,
+                                    padding: "10px 12px",
+                                    border: "1px solid var(--background-modifier-accent)",
+                                    borderRadius: 6
+                                }}
+                            >
+                                <div
+                                    style={{
+                                        width: 40,
+                                        height: 40,
+                                        borderRadius: "50%",
+                                        background: "var(--background-secondary)",
+                                        display: "flex",
+                                        alignItems: "center",
+                                        justifyContent: "center",
+                                        fontWeight: 700
+                                    }}
+                                >
+                                    #
+                                </div>
+                                <div style={{ minWidth: 0 }}>
+                                    <Forms.FormTitle tag="h5" style={{ margin: 0 }}>
+                                        Oda Koruması
+                                    </Forms.FormTitle>
+                                    <Forms.FormText style={{ overflowWrap: "anywhere" }}>
+                                        {getRoomDisplayName(room)} - {room.channelId}
+                                    </Forms.FormText>
+                                </div>
+                                <Button
+                                    variant="secondary"
+                                    size="small"
+                                    onClick={() => {
+                                        removeProtectedRoom(room.channelId);
+                                        refresh();
+                                    }}
+                                >
+                                    Kapat
+                                </Button>
+                            </div>
+                        ))}
                         {activeProtections.map(target => (
                             <div
                                 key={`${target.protection.id}-${target.userId}`}
@@ -2026,6 +2374,8 @@ function ActiveTargetsPanel() {
                             variant="secondary"
                             size="small"
                             onClick={() => {
+                                for (const room of activeProtectedRooms)
+                                    removeProtectedRoom(room.channelId, true);
                                 for (const { protection, userId } of activeProtections)
                                     removeProtectionTarget(protection, userId);
                                 refresh();
@@ -2320,16 +2670,20 @@ function QuickPanelSection({
 
 function QuickPanelRow({
     avatarUrl,
+    badgeText,
     label,
     actionLabel,
     userId,
+    copyLabel = "Kullanıcı ID",
     onClose,
     isDanger
 }: {
-    avatarUrl: string;
+    avatarUrl?: string;
+    badgeText?: string;
     label: string;
     actionLabel: string;
     userId: string;
+    copyLabel?: string;
     onClose(): void;
     isDanger?: boolean;
 }) {
@@ -2344,7 +2698,7 @@ function QuickPanelRow({
                 if ((e.target as HTMLElement)?.closest("button")) return;
                 if (userId) {
                     void copyToClipboard(userId);
-                    showToast("Kullanıcı ID kopyalandı", Toasts.Type.SUCCESS);
+                    showToast(`${copyLabel} kopyalandı`, Toasts.Type.SUCCESS);
                 }
             }}
             style={{
@@ -2358,18 +2712,37 @@ function QuickPanelRow({
                 transition: "background 0.12s ease",
                 cursor: userId ? "pointer" : "default"
             }}
-            title={userId ? "Kullanıcı ID kopyalamak için tıkla" : undefined}
+            title={userId ? `${copyLabel} kopyalamak için tıkla` : undefined}
         >
-            <img
-                src={avatarUrl}
-                style={{
-                    width: 26,
-                    height: 26,
-                    borderRadius: "50%",
-                    background: "rgba(255, 255, 255, 0.06)",
-                    objectFit: "cover"
-                }}
-            />
+            {avatarUrl ? (
+                <img
+                    src={avatarUrl}
+                    style={{
+                        width: 26,
+                        height: 26,
+                        borderRadius: "50%",
+                        background: "rgba(255, 255, 255, 0.06)",
+                        objectFit: "cover"
+                    }}
+                />
+            ) : (
+                <div
+                    style={{
+                        width: 26,
+                        height: 26,
+                        borderRadius: "50%",
+                        background: palette.btnBg,
+                        color: palette.textPrimary,
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "center",
+                        fontSize: 12,
+                        fontWeight: 700
+                    }}
+                >
+                    {badgeText || "#"}
+                </div>
+            )}
             <div style={{ minWidth: 0, lineHeight: 1.2 }}>
                 <div
                     style={{
@@ -2432,6 +2805,8 @@ function ActiveTargetsQuickPanel() {
 
     const activeTargets = getActiveTargets();
     const activeProtections = getActiveProtections();
+    const activeProtectedRooms = getProtectedRooms();
+    const activeMutedRooms = getMutedRooms();
     const activeFollowTargets = getActiveFollowTargets();
     const activeClearDMTargets = getActiveClearDMs();
     const activeTetherTargets = getTetherTargets();
@@ -2442,7 +2817,9 @@ function ActiveTargetsQuickPanel() {
 
     const totalActiveCount =
         activeTargets.length +
+        activeMutedRooms.length +
         activeProtections.length +
+        activeProtectedRooms.length +
         activeFollowTargets.length +
         activeClearDMTargets.length +
         activeTetherTargets.length +
@@ -2500,19 +2877,35 @@ function ActiveTargetsQuickPanel() {
 
     const sections: React.ReactNode[] = [];
 
-    if (activeTargets.length > 0) {
+    if (activeTargets.length > 0 || activeMutedRooms.length > 0) {
         sections.push(
             <QuickPanelSection
                 key="sec-targets"
                 title="Ses Kontrol"
-                count={activeTargets.length}
+                count={activeTargets.length + activeMutedRooms.length}
                 showDivider={sections.length > 0}
                 onClearAll={() => {
+                    for (const room of activeMutedRooms)
+                        disableRoomMute(room.channelId, true, true);
                     for (const { action, userId } of activeTargets)
                         stopAction(action, userId);
                     refresh();
                 }}
             >
+                {activeMutedRooms.map(room => (
+                    <QuickPanelRow
+                        key={`muted-room-${room.channelId}`}
+                        badgeText="#"
+                        label={getRoomDisplayName(room)}
+                        actionLabel="Oda Susturma"
+                        userId={room.channelId}
+                        copyLabel="Kanal ID"
+                        onClose={() => {
+                            disableRoomMute(room.channelId, true, false);
+                            refresh();
+                        }}
+                    />
+                ))}
                 {activeTargets.map(target => (
                     <QuickPanelRow
                         key={`${target.action.id}-${target.userId}`}
@@ -2530,19 +2923,35 @@ function ActiveTargetsQuickPanel() {
         );
     }
 
-    if (activeProtections.length > 0) {
+    if (activeProtections.length > 0 || activeProtectedRooms.length > 0) {
         sections.push(
             <QuickPanelSection
                 key="sec-protections"
                 title={blockedAttackCount > 0 ? `Koruma · ${blockedAttackCount} engellendi` : "Koruma"}
-                count={activeProtections.length}
+                count={activeProtections.length + activeProtectedRooms.length}
                 showDivider={sections.length > 0}
                 onClearAll={() => {
+                    for (const room of activeProtectedRooms)
+                        removeProtectedRoom(room.channelId, true);
                     for (const { protection, userId } of activeProtections)
                         removeProtectionTarget(protection, userId);
                     refresh();
                 }}
             >
+                {activeProtectedRooms.map(room => (
+                    <QuickPanelRow
+                        key={`protected-room-${room.channelId}`}
+                        badgeText="#"
+                        label={getRoomDisplayName(room)}
+                        actionLabel="Oda Koruması"
+                        userId={room.channelId}
+                        copyLabel="Kanal ID"
+                        onClose={() => {
+                            removeProtectedRoom(room.channelId);
+                            refresh();
+                        }}
+                    />
+                ))}
                 {activeProtections.map(target => (
                     <QuickPanelRow
                         key={`${target.protection.id}-${target.userId}`}
@@ -2768,7 +3177,16 @@ function hasActiveTargets() {
     if (!canUseVoiceControl())
         return false;
 
-    return getTargets().length > 0 || getProtectionTargets().length > 0 || getActiveFollowTargets().length > 0 || getActiveClearDMs().length > 0 || getTetherTargets().length > 0 || getActiveShakeTargets().length > 0;
+    return (
+        getTargets().length > 0 ||
+        getProtectionTargets().length > 0 ||
+        getProtectedRooms().length > 0 ||
+        getMutedRooms().length > 0 ||
+        getActiveFollowTargets().length > 0 ||
+        getActiveClearDMs().length > 0 ||
+        getTetherTargets().length > 0 ||
+        getActiveShakeTargets().length > 0
+    );
 }
 
 function isUser(value: any): value is User {
@@ -3299,79 +3717,6 @@ async function bulkPatchChannelVoiceMembers(
     }
 }
 
-function bulkTrackMuteChannelMembers(channel: Channel, enable: boolean) {
-    const guildId = getGuildId(channel);
-    if (!guildId) return;
-
-    const rawUserIds = getChannelVoiceUserIds(channel.id, guildId, false);
-    const userIds = enable ? rawUserIds.filter(uid => !isImmuneFromBulkHarm(uid)) : rawUserIds;
-    if (userIds.length === 0) {
-        showToast("Bu ses kanalında işlem yapılacak kimse yok", Toasts.Type.FAILURE);
-        return;
-    }
-
-    const muteAction = getAction("mute");
-    if (enable) {
-        for (const uid of userIds) {
-            const userObj = UserStore.getUser(uid) ?? ({ id: uid, username: uid } as User);
-            if (!isTargetActive(muteAction, uid)) {
-                addTarget(muteAction, userObj);
-            }
-        }
-        void bulkPatchChannelVoiceMembers(
-            channel,
-            { mute: true },
-            c => `${c} kişi kalıcı susturmaya alınıyor...`,
-            c => `${c} kişi kalıcı susturmaya alındı`,
-            false,
-            true
-        );
-    } else {
-        for (const uid of userIds) {
-            removeTarget(muteAction, uid);
-        }
-        void bulkPatchChannelVoiceMembers(
-            channel,
-            { mute: false },
-            c => `${c} kişinin kalıcı susturması kapatılıyor...`,
-            c => `${c} kişinin kalıcı susturması kaldırıldı`,
-            false,
-            false
-        );
-    }
-}
-
-function bulkProtectChannelMembers(channel: Channel, enable: boolean) {
-    const guildId = getGuildId(channel);
-    if (!guildId) return;
-
-    const userIds = getChannelVoiceUserIds(channel.id, guildId, true);
-    if (userIds.length === 0) {
-        showToast("Bu ses kanalında korumaya alınacak kimse yok", Toasts.Type.FAILURE);
-        return;
-    }
-
-    const muteProt = getProtection("muteProtection");
-    const deafProt = getProtection("deafenProtection");
-    const channelLabel = channel.name || "Ses Kanalı";
-
-    if (enable) {
-        for (const uid of userIds) {
-            const userObj = UserStore.getUser(uid) ?? ({ id: uid, username: uid } as User);
-            if (!isProtectionActive(muteProt, uid)) addProtectionTarget(muteProt, userObj);
-            if (!isProtectionActive(deafProt, uid)) addProtectionTarget(deafProt, userObj);
-            reconcileUserVoiceState(uid, undefined, true);
-        }
-        showToast(`${channelLabel}: ${userIds.length} kişi sustur ve kulaklık korumasına alındı`, Toasts.Type.SUCCESS);
-    } else {
-        for (const uid of userIds) {
-            removeProtectionTarget(muteProt, uid);
-            removeProtectionTarget(deafProt, uid);
-        }
-        showToast(`${channelLabel}: ${userIds.length} kişinin koruması kapatıldı`, Toasts.Type.INFO);
-    }
-}
-
 function addChannelVoiceControlMenu(children: Array<any>, channel: Channel | null) {
     if (!canUseVoiceControl() || !channel || hasVoiceControlMenu(children))
         return;
@@ -3388,8 +3733,27 @@ function addChannelVoiceControlMenu(children: Array<any>, channel: Channel | nul
     const myVoiceChannelId = SelectedChannelStore.getVoiceChannelId();
     const myChannel = myVoiceChannelId ? ChannelStore.getChannel(myVoiceChannelId) : null;
     const canPullToMyRoom = Boolean(myVoiceChannelId && myVoiceChannelId !== channel.id && getGuildId(myChannel) === guildId);
+    const roomProtected = isRoomProtected(channel.id);
+    const roomMuted = isRoomMuted(channel.id);
 
     children.splice(-1, 0, (
+        <Menu.MenuGroup key="asinroz-voice-control-channel-room-group">
+            <Menu.MenuCheckboxItem
+                id="asinroz-voice-control-channel-room-protect"
+                key="channel-room-protect"
+                label="Odadaki Herkesi Korumaya Al"
+                checked={roomProtected}
+                action={() => toggleRoomProtection(channel)}
+            />
+            <Menu.MenuCheckboxItem
+                id="asinroz-voice-control-channel-room-mute"
+                key="channel-room-mute"
+                label="Odadaki Herkesi Susturmaya Al"
+                checked={roomMuted}
+                action={() => toggleRoomMute(channel)}
+            />
+        </Menu.MenuGroup>
+    ), (
         <Menu.MenuGroup key="asinroz-voice-control-channel-group">
             <Menu.MenuItem
                 id="asinroz-voice-control-channel-mute-all"
@@ -3469,113 +3833,56 @@ function addChannelVoiceControlMenu(children: Array<any>, channel: Channel | nul
                     );
                 }}
             />
-            <Menu.MenuItem
-                id="asinroz-voice-control-channel-more"
-                key="channel-more"
-                label={`Taşı / Çek / Koruma İşlemleri${totalSuffix}`}
-            >
-                {canPullToMyRoom && myVoiceChannelId && (
-                    <Menu.MenuItem
-                        id="asinroz-voice-control-channel-pull-here"
-                        key="channel-pull-here"
-                        label="Odadaki Herkesi Odama Çek"
-                        action={() => {
-                            void bulkPatchChannelVoiceMembers(
-                                channel,
-                                { channel_id: myVoiceChannelId },
-                                c => `${c} kişi odanıza çekiliyor...`,
-                                c => `${c} kişi odanıza çekildi`,
-                                false,
-                                false
-                            );
-                        }}
-                    />
-                )}
-                {otherVoiceChannels.length > 0 && (
-                    <Menu.MenuItem
-                        id="asinroz-voice-control-channel-move-all"
-                        key="channel-move-all"
-                        label="Herkesi Başka Odaya Taşı"
-                    >
-                        {otherVoiceChannels.map(targetChan => (
-                            <Menu.MenuItem
-                                id={`asinroz-voice-control-channel-move-${targetChan.id}`}
-                                key={targetChan.id}
-                                label={targetChan.name}
-                                action={() => {
-                                    void bulkPatchChannelVoiceMembers(
-                                        channel,
-                                        { channel_id: targetChan.id },
-                                        c => `${c} kişi ${targetChan.name} odasına taşınıyor...`,
-                                        c => `${c} kişi ${targetChan.name} odasına taşındı`,
-                                        true,
-                                        false
-                                    );
-                                }}
-                            />
-                        ))}
-                    </Menu.MenuItem>
-                )}
-                <Menu.MenuSeparator />
+            {(canPullToMyRoom || otherVoiceChannels.length > 0) && (
                 <Menu.MenuItem
-                    id="asinroz-voice-control-channel-protect-all"
-                    key="channel-protect-all"
-                    label="Odadaki Herkesi Korumaya Al (Sustur + Kulaklık)"
-                    action={() => bulkProtectChannelMembers(channel, true)}
-                />
-                <Menu.MenuItem
-                    id="asinroz-voice-control-channel-unprotect-all"
-                    key="channel-unprotect-all"
-                    label="Odadakilerin Korumasını Kapat"
-                    action={() => bulkProtectChannelMembers(channel, false)}
-                />
-                <Menu.MenuSeparator />
-                <Menu.MenuItem
-                    id="asinroz-voice-control-channel-mute-deafen-all"
-                    key="channel-mute-deafen-all"
-                    label="Herkesi Sustur ve Kulaklığını Kapat"
-                    color="danger"
-                    action={() => {
-                        void bulkPatchChannelVoiceMembers(
-                            channel,
-                            { mute: true, deaf: true },
-                            c => `${c} kişi susturulup sağırlaştırılıyor...`,
-                            c => `${c} kişi susturulup sağırlaştırıldı`,
-                            false,
-                            true
-                        );
-                    }}
-                />
-                <Menu.MenuItem
-                    id="asinroz-voice-control-channel-unmute-undeafen-all"
-                    key="channel-unmute-undeafen-all"
-                    label="Susturma ve Kulaklığı Kaldır"
-                    action={() => {
-                        void bulkPatchChannelVoiceMembers(
-                            channel,
-                            { mute: false, deaf: false },
-                            c => `${c} kişinin susturma ve kulaklığı kaldırılıyor...`,
-                            c => `${c} kişinin susturma ve kulaklığı kaldırıldı`,
-                            false,
-                            false
-                        );
-                    }}
-                />
-                <Menu.MenuSeparator />
-                <Menu.MenuItem
-                    id="asinroz-voice-control-channel-track-mute-all"
-                    key="channel-track-mute-all"
-                    label="Odadaki Herkesi Kalıcı Sustur (Takibe Al)"
-                    color="danger"
-                    action={() => bulkTrackMuteChannelMembers(channel, true)}
-                />
-                <Menu.MenuItem
-                    id="asinroz-voice-control-channel-untrack-mute-all"
-                    key="channel-untrack-mute-all"
-                    label="Odadakilerin Kalıcı Susturmasını Kapat"
-                    action={() => bulkTrackMuteChannelMembers(channel, false)}
-                />
-            </Menu.MenuItem>
+                    id="asinroz-voice-control-channel-move-pull"
+                    key="channel-move-pull"
+                    label={`Taşı / Çek${totalSuffix}`}
+                >
+                    {canPullToMyRoom && myVoiceChannelId && (
+                        <Menu.MenuItem
+                            id="asinroz-voice-control-channel-pull-here"
+                            key="channel-pull-here"
+                            label="Odadaki Herkesi Odama Çek"
+                            action={() => {
+                                void bulkPatchChannelVoiceMembers(
+                                    channel,
+                                    { channel_id: myVoiceChannelId },
+                                    c => `${c} kişi odanıza çekiliyor...`,
+                                    c => `${c} kişi odanıza çekildi`,
+                                    false,
+                                    false
+                                );
+                            }}
+                        />
+                    )}
+                    {otherVoiceChannels.length > 0 && (
+                        <Menu.MenuItem
+                            id="asinroz-voice-control-channel-move-all"
+                            key="channel-move-all"
+                            label="Herkesi Başka Odaya Taşı"
+                        >
+                            {otherVoiceChannels.map(targetChan => (
+                                <Menu.MenuItem
+                                    id={`asinroz-voice-control-channel-move-${targetChan.id}`}
+                                    key={targetChan.id}
+                                    label={targetChan.name}
+                                    action={() => {
+                                        void bulkPatchChannelVoiceMembers(
+                                            channel,
+                                            { channel_id: targetChan.id },
+                                            c => `${c} kişi ${targetChan.name} odasına taşınıyor...`,
+                                            c => `${c} kişi ${targetChan.name} odasına taşındı`,
+                                            true,
+                                            false
+                                        );
+                                    }}
+                                />
+                            ))}
+                        </Menu.MenuItem>
+                    )}
+                </Menu.MenuItem>
+            )}
         </Menu.MenuGroup>
     ));
 }
@@ -3756,8 +4063,14 @@ function processVoiceStatesImmediate(voiceStates: VoiceState[], fromRawGateway =
             updatedAt: now
         };
 
+        const prevCached = latestVoiceStates.get(rawState.userId);
+        if (prevCached?.channelId || rawState.oldChannelId) {
+            seenInVoiceUsers.add(rawState.userId);
+        }
+
         if (normalizedState.channelId) {
             latestVoiceStates.set(normalizedState.userId, normalizedState);
+            seenInVoiceUsers.add(normalizedState.userId);
             if (normalizedState.userId === currentUserId) {
                 lastMyVoiceChannelId = normalizedState.channelId;
             }
@@ -3917,6 +4230,12 @@ export default definePlugin({
             if (currentUserId && isProtectionActive(getProtection("moveProtection"), currentUserId)) {
                 const gId = getGuildId(ChannelStore.getChannel(myChan));
                 if (gId) lockedChannelByUser.set(currentUserId, { guildId: gId, channelId: myChan });
+            }
+        }
+
+        for (const t of getTargets()) {
+            if (getVoiceState(t.userId)?.channelId) {
+                seenInVoiceUsers.add(t.userId);
             }
         }
 
